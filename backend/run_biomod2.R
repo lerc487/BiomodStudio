@@ -1,0 +1,361 @@
+options(stringsAsFactors = FALSE, warn = 1)
+
+suppressPackageStartupMessages({
+  library(jsonlite)
+  library(terra)
+  suppressWarnings(library(biomod2))
+})
+
+args <- commandArgs(trailingOnly = TRUE)
+if (length(args) != 1) stop("Usage: Rscript run_biomod2.R <job.json>")
+config_path <- args[[1]]
+if (!file.exists(config_path)) stop("Job configuration does not exist: ", config_path)
+cfg <- jsonlite::fromJSON(config_path, simplifyVector = TRUE)
+
+dir.create(cfg$output_dir, recursive = TRUE, showWarnings = FALSE)
+log_file <- file.path(cfg$output_dir, "biomodstudio_run.log")
+log_connection <- file(log_file, open = "wt", encoding = "UTF-8")
+sink(log_connection, type = "output", split = TRUE)
+sink(log_connection, type = "message", append = TRUE)
+on.exit({
+  sink(type = "message")
+  sink(type = "output")
+  close(log_connection)
+}, add = TRUE)
+
+say <- function(...) {
+  cat(format(Sys.time(), "[%Y-%m-%d %H:%M:%S] "), ..., "\n", sep = "")
+  flush.console()
+}
+
+safe_name <- function(x) {
+  x <- gsub("[^[:alnum:]_.-]+", "_", x)
+  x <- gsub("_+", "_", x)
+  ifelse(nchar(x) == 0, "species", x)
+}
+
+read_occurrences <- function(path) {
+  data <- tryCatch(
+    read.csv(path, check.names = FALSE, fileEncoding = "UTF-8-BOM"),
+    error = function(e) read.csv(path, check.names = FALSE)
+  )
+  if (nrow(data) == 0) stop("物种数据表没有记录。")
+  data
+}
+
+build_species_tables <- function(data, cfg) {
+  required <- c(cfg$lon_col, cfg$lat_col)
+  missing <- setdiff(required, names(data))
+  if (length(missing)) stop("数据缺少列：", paste(missing, collapse = ", "))
+
+  mode <- cfg$table_mode
+  if (mode == "single") {
+    response <- if (nzchar(cfg$response_col) && cfg$response_col %in% names(data)) {
+      data[[cfg$response_col]]
+    } else rep(1, nrow(data))
+    return(setNames(list(data.frame(
+      lon = data[[cfg$lon_col]], lat = data[[cfg$lat_col]], response = response
+    )), cfg$single_species))
+  }
+  if (mode == "long") {
+    if (!(cfg$species_col %in% names(data))) stop("找不到物种名称列：", cfg$species_col)
+    species_names <- unique(as.character(data[[cfg$species_col]]))
+    species_names <- species_names[!is.na(species_names) & nzchar(species_names)]
+    out <- lapply(species_names, function(sp) {
+      part <- data[as.character(data[[cfg$species_col]]) == sp, , drop = FALSE]
+      response <- if (nzchar(cfg$response_col) && cfg$response_col %in% names(part)) {
+        part[[cfg$response_col]]
+      } else rep(1, nrow(part))
+      data.frame(lon = part[[cfg$lon_col]], lat = part[[cfg$lat_col]], response = response)
+    })
+    return(setNames(out, species_names))
+  }
+  if (mode == "wide") {
+    excluded <- unique(c(cfg$lon_col, cfg$lat_col, cfg$species_col, cfg$response_col))
+    species_cols <- setdiff(names(data), excluded)
+    if (!length(species_cols)) stop("宽表中没有可用的物种0/1列。")
+    out <- lapply(species_cols, function(sp) data.frame(
+      lon = data[[cfg$lon_col]], lat = data[[cfg$lat_col]], response = data[[sp]]
+    ))
+    return(setNames(out, species_cols))
+  }
+  stop("未知表格结构：", mode)
+}
+
+load_environment <- function(cfg) {
+  files <- list.files(cfg$environment_dir, pattern = "\\.(asc|tif|tiff|grd)$",
+                      full.names = TRUE, ignore.case = TRUE)
+  if (!length(files)) stop("环境目录中没有 ASC/TIF/TIFF/GRD 栅格。")
+  file_names <- tools::file_path_sans_ext(basename(files))
+  requested <- as.character(cfg$selected_variables)
+  requested <- requested[nzchar(requested)]
+  if (length(requested)) {
+    missing <- setdiff(requested, file_names)
+    if (length(missing)) stop("指定环境变量文件不存在：", paste(missing, collapse = ", "))
+    files <- files[match(requested, file_names)]
+    file_names <- requested
+  }
+  layers <- lapply(files, terra::rast)
+  template <- layers[[1]]
+  layers <- lapply(seq_along(layers), function(i) {
+    layer <- layers[[i]]
+    if (terra::nlyr(layer) != 1) stop("每个环境文件必须只有一个图层：", files[[i]])
+    same <- terra::compareGeom(template, layer, stopOnError = FALSE)
+    if (!same) {
+      say("对齐环境变量：", basename(files[[i]]))
+      layer <- terra::project(layer, template, method = "bilinear")
+    }
+    names(layer) <- file_names[[i]]
+    layer
+  })
+  env <- do.call(c, layers)
+  if (anyDuplicated(names(env))) names(env) <- make.unique(names(env))
+  env
+}
+
+select_environment <- function(env, cfg) {
+  requested <- as.character(cfg$selected_variables)
+  requested <- requested[nzchar(requested)]
+  if (length(requested)) {
+    missing <- setdiff(requested, names(env))
+    if (length(missing)) stop("指定环境变量不存在：", paste(missing, collapse = ", "))
+    return(env[[requested]])
+  }
+  sample_values <- terra::spatSample(env, size = min(50000, terra::ncell(env)),
+                                     method = "random", na.rm = TRUE, as.df = TRUE)
+  numeric_ok <- vapply(sample_values, function(x) {
+    is.numeric(x) && is.finite(stats::sd(x, na.rm = TRUE)) && stats::sd(x, na.rm = TRUE) > 0
+  }, logical(1))
+  sample_values <- sample_values[, numeric_ok, drop = FALSE]
+  if (ncol(sample_values) < 2) return(env[[names(sample_values)]])
+
+  correlation <- suppressWarnings(stats::cor(sample_values, method = "spearman", use = "pairwise.complete.obs"))
+  keep <- colnames(correlation)
+  threshold <- as.numeric(cfg$correlation_threshold)
+  while (length(keep) > 1) {
+    current <- abs(correlation[keep, keep, drop = FALSE])
+    diag(current) <- 0
+    max_cor <- max(current, na.rm = TRUE)
+    if (!is.finite(max_cor) || max_cor <= threshold) break
+    pair <- which(current == max_cor, arr.ind = TRUE)[1, ]
+    v1 <- rownames(current)[pair[1]]
+    v2 <- colnames(current)[pair[2]]
+    mean1 <- mean(current[v1, setdiff(keep, v1)], na.rm = TRUE)
+    mean2 <- mean(current[v2, setdiff(keep, v2)], na.rm = TRUE)
+    keep <- setdiff(keep, if (mean1 >= mean2) v1 else v2)
+  }
+  max_vars <- max(1L, as.integer(cfg$max_variables))
+  keep <- head(keep, max_vars)
+  say("自动保留变量：", paste(keep, collapse = ", "))
+  env[[keep]]
+}
+
+clean_species <- function(data, env) {
+  data$lon <- suppressWarnings(as.numeric(data$lon))
+  data$lat <- suppressWarnings(as.numeric(data$lat))
+  data$response <- suppressWarnings(as.numeric(data$response))
+  data <- data[is.finite(data$lon) & is.finite(data$lat) & is.finite(data$response), , drop = FALSE]
+  data$response <- ifelse(data$response > 0, 1, 0)
+  data <- unique(data[, c("lon", "lat", "response")])
+  cells <- terra::cellFromXY(env[[1]], data[, c("lon", "lat")])
+  values <- terra::extract(env, data[, c("lon", "lat")], ID = FALSE)
+  keep <- !is.na(cells) & stats::complete.cases(values)
+  data <- data[keep, , drop = FALSE]
+  cells <- cells[keep]
+  pres <- data$response == 1
+  if (any(pres)) {
+    keep_presence <- !duplicated(cells[pres])
+    idx_presence <- which(pres)[keep_presence]
+    idx_absence <- which(!pres)
+    data <- data[c(idx_presence, idx_absence), , drop = FALSE]
+  }
+  data
+}
+
+sample_tier <- function(n_presence) {
+  if (n_presence < 5) return("insufficient")
+  if (n_presence < 10) return("exploratory")
+  if (n_presence < 30) return("small")
+  "standard"
+}
+
+policy_for <- function(n_presence, cfg) {
+  tier <- sample_tier(n_presence)
+  algorithms <- as.character(cfg$algorithms)
+  if (tier == "exploratory") algorithms <- intersect(algorithms, c("GLM", "SRE", "MAXNET"))
+  if (tier == "small") algorithms <- intersect(algorithms, c("GLM", "GAM", "CTA", "RF", "SRE", "MAXNET"))
+  if (!length(algorithms) && tier != "insufficient") algorithms <- "GLM"
+
+  cv <- as.character(cfg$cv_strategy)
+  if (cv == "auto") {
+    cv <- if (tier == "standard") "block" else if (tier == "small") "kfold" else "random"
+  }
+  list(tier = tier, algorithms = algorithms, cv = cv)
+}
+
+write_point_map <- function(data, env, path, title) {
+  grDevices::png(path, width = 1500, height = 1100, res = 160)
+  on.exit(grDevices::dev.off(), add = TRUE)
+  plot(env[[1]], main = title, xlab = "Longitude", ylab = "Latitude")
+  points(data$lon[data$response == 1], data$lat[data$response == 1],
+         pch = 21, bg = "cyan", col = "black", cex = 0.9)
+}
+
+write_suitability_map <- function(grid, points_data, path, title) {
+  grDevices::png(path, width = 1500, height = 1100, res = 160)
+  on.exit(grDevices::dev.off(), add = TRUE)
+  plot(grid, col = hcl.colors(100, "YlOrRd"), main = title,
+       xlab = "Longitude", ylab = "Latitude")
+  points(points_data$lon[points_data$response == 1], points_data$lat[points_data$response == 1],
+         pch = 21, bg = "cyan", col = "black", cex = 0.7)
+}
+
+run_species <- function(species_name, raw_data, env, cfg) {
+  output <- file.path(cfg$output_dir, safe_name(species_name))
+  dir.create(output, recursive = TRUE, showWarnings = FALSE)
+  data <- clean_species(raw_data, env)
+  n_presence <- sum(data$response == 1)
+  n_absence <- sum(data$response == 0)
+  policy <- policy_for(n_presence, cfg)
+  say("物种 ", species_name, "：出现点=", n_presence, "，缺失点=", n_absence,
+      "，等级=", policy$tier)
+
+  utils::write.csv(data, file.path(output, "clean_occurrences.csv"), row.names = FALSE)
+  summary <- list(
+    species = species_name,
+    valid_presences = n_presence,
+    valid_absences = n_absence,
+    sample_tier = policy$tier,
+    algorithms = policy$algorithms,
+    cv_strategy = policy$cv,
+    status = "prepared"
+  )
+  write_point_map(data, env, file.path(output, "occurrence_points.png"),
+                  paste0(species_name, " occurrence points (n=", n_presence, ")"))
+
+  if (policy$tier == "insufficient") {
+    summary$status <- "not_modelled_insufficient_presences"
+    jsonlite::write_json(summary, file.path(output, "summary.json"), pretty = TRUE, auto_unbox = TRUE)
+    say("跳过正式建模：有效出现点少于5个。")
+    return(summary)
+  }
+
+  species_env <- env
+  max_for_tier <- switch(policy$tier, exploratory = 3L, small = 5L, standard = as.integer(cfg$max_variables))
+  if (terra::nlyr(species_env) > max_for_tier) species_env <- species_env[[seq_len(max_for_tier)]]
+  model_dir <- file.path(output, "biomod_workspace")
+  dir.create(model_dir, recursive = TRUE, showWarnings = FALSE)
+
+  presence_only <- cfg$observation_type == "presence_only" || n_absence == 0
+  formatted <- BIOMOD_FormatingData(
+    resp.name = safe_name(species_name),
+    resp.var = data$response,
+    resp.xy = data[, c("lon", "lat")],
+    expl.var = species_env,
+    dir.name = model_dir,
+    PA.nb.rep = if (presence_only) as.integer(cfg$pa_repetitions) else 0,
+    PA.nb.absences = as.integer(cfg$pa_absences),
+    PA.strategy = if (presence_only) "random" else NULL,
+    na.rm = TRUE,
+    filter.raster = TRUE,
+    seed.val = as.integer(cfg$seed)
+  )
+
+  cv_args <- list(
+    bm.format = formatted,
+    modeling.id = "BiomodStudio",
+    models = policy$algorithms,
+    CV.strategy = policy$cv,
+    CV.nb.rep = as.integer(cfg$cv_repetitions),
+    CV.do.full.models = TRUE,
+    OPT.strategy = "bigboss",
+    metric.eval = c("TSS", "AUCroc"),
+    var.import = 3,
+    nb.cpu = as.integer(cfg$cpu),
+    seed.val = as.integer(cfg$seed)
+  )
+  if (policy$cv == "random") cv_args$CV.perc <- as.numeric(cfg$cv_training_percent) / 100
+  if (policy$cv == "kfold") cv_args$CV.k <- min(5L, max(2L, floor(n_presence / 3)))
+  if (policy$cv == "strat") cv_args$CV.strat <- "both"
+
+  model <- do.call(BIOMOD_Modeling, cv_args)
+  evaluations <- get_evaluations(model)
+  utils::write.csv(evaluations, file.path(output, "model_evaluations.csv"), row.names = FALSE)
+
+  projection <- BIOMOD_Projection(
+    bm.mod = model,
+    proj.name = "current",
+    new.env = species_env,
+    models.chosen = "all",
+    metric.binary = "TSS",
+    build.clamping.mask = TRUE,
+    nb.cpu = as.integer(cfg$cpu),
+    seed.val = as.integer(cfg$seed)
+  )
+  single_predictions <- get_predictions(projection)
+  terra::writeRaster(single_predictions, file.path(output, "single_model_predictions.tif"), overwrite = TRUE)
+
+  ensemble_ok <- tryCatch({
+    ensemble <- BIOMOD_EnsembleModeling(
+      bm.mod = model,
+      models.chosen = "all",
+      em.by = "all",
+      em.algo = c("EMmean", "EMwmean", "EMcv", "EMca"),
+      metric.select = "TSS",
+      metric.select.thresh = as.numeric(cfg$ensemble_tss),
+      metric.eval = c("TSS", "AUCroc"),
+      nb.cpu = as.integer(cfg$cpu),
+      seed.val = as.integer(cfg$seed)
+    )
+    ensemble_projection <- BIOMOD_EnsembleForecasting(
+      bm.em = ensemble,
+      bm.proj = projection,
+      models.chosen = "all",
+      metric.binary = "TSS",
+      nb.cpu = as.integer(cfg$cpu)
+    )
+    ensemble_predictions <- get_predictions(ensemble_projection)
+    terra::writeRaster(ensemble_predictions, file.path(output, "ensemble_predictions.tif"), overwrite = TRUE)
+    mean_index <- grep("EMwmean|EMmean", names(ensemble_predictions), ignore.case = TRUE)
+    if (!length(mean_index)) mean_index <- 1L
+    mean_grid <- ensemble_predictions[[mean_index[[1]]]]
+    terra::writeRaster(mean_grid, file.path(output, "ensemble_mean.tif"), overwrite = TRUE)
+    write_suitability_map(mean_grid, data, file.path(output, "ensemble_suitability.png"),
+                          paste0(species_name, " ensemble suitability"))
+    TRUE
+  }, error = function(e) {
+    say("集成模型不可用，保留单模型结果：", conditionMessage(e))
+    FALSE
+  })
+
+  if (ensemble_ok) {
+    summary$status <- "modelled_with_ensemble"
+  } else {
+    summary$status <- "modelled_without_ensemble"
+  }
+
+  summary$variables <- names(species_env)
+  jsonlite::write_json(summary, file.path(output, "summary.json"), pretty = TRUE, auto_unbox = TRUE)
+  summary
+}
+
+say("BiomodStudio backend started; biomod2 ", as.character(packageVersion("biomod2")))
+occurrences <- read_occurrences(cfg$occurrence_file)
+species_tables <- build_species_tables(occurrences, cfg)
+environment <- load_environment(cfg)
+environment <- select_environment(environment, cfg)
+say("环境变量数量：", terra::nlyr(environment), "；物种数量：", length(species_tables))
+
+results <- lapply(names(species_tables), function(sp) {
+  tryCatch(run_species(sp, species_tables[[sp]], environment, cfg), error = function(e) {
+    say("物种 ", sp, " 失败：", conditionMessage(e))
+    output <- file.path(cfg$output_dir, safe_name(sp))
+    dir.create(output, recursive = TRUE, showWarnings = FALSE)
+    failure <- list(species = sp, status = "failed", error = conditionMessage(e))
+    jsonlite::write_json(failure, file.path(output, "summary.json"), pretty = TRUE, auto_unbox = TRUE)
+    failure
+  })
+})
+names(results) <- names(species_tables)
+jsonlite::write_json(results, file.path(cfg$output_dir, "run_summary.json"), pretty = TRUE, auto_unbox = TRUE)
+say("全部任务结束。")

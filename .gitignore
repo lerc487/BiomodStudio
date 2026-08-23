@@ -1,0 +1,26 @@
+# Portable builds and embedded runtimes
+dist/
+build-work/
+.build-tools/
+runtime/
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# R local state
+.Rhistory
+.RData
+.Rproj.user/
+
+# Machine-specific smoke-test jobs and outputs
+examples/local_*.json
+smoke-test-output/
+full-test-output*/
+
+# Editor and OS files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
