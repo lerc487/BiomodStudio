@@ -60,6 +60,11 @@ class BiomodStudioApp(tk.Tk):
         self.variables[name] = value
         return value
 
+    def _bool_v(self, name: str, default: bool = False) -> tk.BooleanVar:
+        value = tk.BooleanVar(value=default)
+        self.variables[name] = value
+        return value
+
     def _build_ui(self) -> None:
         style = ttk.Style(self)
         if "vista" in style.theme_names():
@@ -169,8 +174,17 @@ class BiomodStudioApp(tk.Tk):
         self._row_entry(fields, 6, "TSS集成阈值", "ensemble_tss", "0.6")
         self._row_entry(fields, 7, "CPU核心数", "cpu", "1")
         self._row_entry(fields, 8, "随机种子", "seed", "123")
-        ttk.Label(tab, text="auto 会根据每个物种的有效出现点数降低变量数、算法复杂度或停止正式建模。",
-                  foreground="#444").grid(row=2, column=0, columnspan=4, sticky="w")
+        ttk.Checkbutton(
+            tab,
+            text="允许3–4个独立点生成极小样本探索性预测图（不可作为正式模型精度结论）",
+            variable=self._bool_v("allow_tiny_sample", False),
+        ).grid(row=2, column=0, columnspan=4, sticky="w", pady=(0, 6))
+        ttk.Label(
+            tab,
+            text="auto 会根据有效出现点数降低变量数和算法复杂度。极小样本模式仅使用 MAXNET/SRE、最多2个变量，并在输出中写入醒目警告。",
+            foreground="#9a3412",
+            wraplength=850,
+        ).grid(row=3, column=0, columnspan=4, sticky="w")
 
     def _build_run_tab(self) -> None:
         tab = self.run_tab
@@ -252,7 +266,7 @@ class BiomodStudioApp(tk.Tk):
             return cast(str(self.variables[name].get()).strip())
 
         return {
-            "schema_version": 1,
+            "schema_version": 2,
             "occurrence_file": str(self.variables["occurrence_file"].get()).strip(),
             "table_mode": str(self.variables["table_mode"].get()),
             "lon_col": str(self.variables["lon_col"].get()).strip(),
@@ -267,6 +281,7 @@ class BiomodStudioApp(tk.Tk):
             "max_variables": number("max_variables", int),
             "algorithms": [name for name, var in self.algorithm_vars.items() if var.get()],
             "sample_policy": str(self.variables["sample_policy"].get()).strip(),
+            "allow_tiny_sample": bool(self.variables["allow_tiny_sample"].get()),
             "cv_strategy": str(self.variables["cv_strategy"].get()).strip(),
             "cv_repetitions": number("cv_repetitions", int),
             "cv_training_percent": number("cv_training_percent", int),
@@ -327,6 +342,15 @@ class BiomodStudioApp(tk.Tk):
         except Exception as exc:
             messagebox.showerror(APP_NAME, str(exc))
             return
+
+        if config["allow_tiny_sample"]:
+            proceed = messagebox.askyesno(
+                APP_NAME,
+                "极小样本模式只能生成探索性预测图，不能提供可靠的AUC/TSS验证，"
+                "也不能替代补充采样。\n\n是否确认继续？",
+            )
+            if not proceed:
+                return
 
         rscript = find_rscript()
         if not rscript:

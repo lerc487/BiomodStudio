@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "occurrence_file": "C:/data/species.csv",
   "table_mode": "single",
   "lon_col": "lon",
@@ -14,6 +14,7 @@
   "max_variables": 8,
   "algorithms": ["GLM", "GAM", "GBM", "RF", "MAXNET", "SRE"],
   "sample_policy": "auto",
+  "allow_tiny_sample": false,
   "cv_strategy": "auto",
   "cv_repetitions": 3,
   "cv_training_percent": 80,

@@ -1,13 +1,18 @@
 param(
     [string]$PythonExe = "C:\Users\e\.cache\codex-runtimes\codex-primary-runtime\dependencies\python\python.exe",
     [string]$RRoot = "C:\Program Files\R\R-4.4.2",
-    [string]$PrivateRLibrary = "C:\r_lib_biomodstudio"
+    [string]$PrivateRLibrary = "C:\r_lib_biomodstudio",
+    [string]$OutputRoot = ""
 )
 
 $ErrorActionPreference = "Stop"
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
 $BuildTools = Join-Path $ProjectRoot ".build-tools"
-$DistRoot = Join-Path $ProjectRoot "dist"
+$DistRoot = if ([string]::IsNullOrWhiteSpace($OutputRoot)) {
+    Join-Path $ProjectRoot "dist"
+} else {
+    [System.IO.Path]::GetFullPath($OutputRoot)
+}
 $AppDist = Join-Path $DistRoot "BiomodStudio"
 
 if (-not (Test-Path -LiteralPath $PythonExe)) { throw "Python not found: $PythonExe" }

@@ -14,6 +14,18 @@ does not need Python, R or Java installed.
 For presence-only data, leave the response column empty. For systematic field
 surveys, select presence/absence and provide zeroes for surveyed non-detections.
 
+## Extreme small-sample exploratory mode
+
+The GUI includes an opt-in mode for species with only 3-4 independent presence
+raster cells. It restricts modeling to MAXNET and SRE, uses at most two
+environmental variables, projects full-data models only, and writes an
+exploratory mean raster plus a warning file. The resulting map is an
+environmental extrapolation for visualization, not a formally validated SDM;
+AUC/TSS values from 3-4 cells must not be used as evidence of model accuracy.
+
+The mode is disabled by default. Fewer than three independent presence cells
+are never modeled.
+
 ## Development run
 
 ```powershell
@@ -28,4 +40,3 @@ The backend requires biomod2 4.3 or newer.
 Run `build\build_portable.ps1`. The script creates a one-folder application
 containing the GUI, backend scripts and a private R runtime. See comments in the
 build script before the first build.
-

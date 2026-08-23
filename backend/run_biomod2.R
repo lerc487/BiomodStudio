@@ -11,6 +11,7 @@ if (length(args) != 1) stop("Usage: Rscript run_biomod2.R <job.json>")
 config_path <- args[[1]]
 if (!file.exists(config_path)) stop("Job configuration does not exist: ", config_path)
 cfg <- jsonlite::fromJSON(config_path, simplifyVector = TRUE)
+if (is.null(cfg$allow_tiny_sample)) cfg$allow_tiny_sample <- FALSE
 
 dir.create(cfg$output_dir, recursive = TRUE, showWarnings = FALSE)
 log_file <- file.path(cfg$output_dir, "biomodstudio_run.log")
@@ -203,7 +204,8 @@ clean_species <- function(data, env) {
 }
 
 sample_tier <- function(n_presence) {
-  if (n_presence < 5) return("insufficient")
+  if (n_presence < 3) return("insufficient")
+  if (n_presence < 5) return("tiny")
   if (n_presence < 10) return("exploratory")
   if (n_presence < 30) return("small")
   "standard"
@@ -212,15 +214,25 @@ sample_tier <- function(n_presence) {
 policy_for <- function(n_presence, cfg) {
   tier <- sample_tier(n_presence)
   algorithms <- as.character(cfg$algorithms)
+  if (tier == "tiny") {
+    algorithms <- if (isTRUE(cfg$allow_tiny_sample)) c("MAXNET", "SRE") else character()
+  }
   if (tier == "exploratory") algorithms <- intersect(algorithms, c("GLM", "SRE", "MAXNET"))
   if (tier == "small") algorithms <- intersect(algorithms, c("GLM", "GAM", "CTA", "RF", "SRE", "MAXNET"))
-  if (!length(algorithms) && tier != "insufficient") algorithms <- "GLM"
+  if (!length(algorithms) && !(tier %in% c("insufficient", "tiny"))) algorithms <- "GLM"
 
   cv <- as.character(cfg$cv_strategy)
-  if (cv == "auto") {
+  if (tier == "tiny") {
+    cv <- "random"
+  } else if (cv == "auto") {
     cv <- if (tier == "standard") "block" else if (tier == "small") "kfold" else "random"
   }
-  list(tier = tier, algorithms = algorithms, cv = cv)
+  list(
+    tier = tier,
+    algorithms = algorithms,
+    cv = cv,
+    tiny_mode = tier == "tiny" && isTRUE(cfg$allow_tiny_sample)
+  )
 }
 
 write_point_map <- function(data, env, path, title) {
@@ -263,15 +275,26 @@ run_species <- function(species_name, raw_data, env, cfg) {
   write_point_map(data, env, file.path(output, "occurrence_points.png"),
                   paste0(species_name, " occurrence points (n=", n_presence, ")"))
 
-  if (policy$tier == "insufficient") {
+  if (policy$tier == "insufficient" || (policy$tier == "tiny" && !policy$tiny_mode)) {
     summary$status <- "not_modelled_insufficient_presences"
+    summary$exploratory_only <- FALSE
     jsonlite::write_json(summary, file.path(output, "summary.json"), pretty = TRUE, auto_unbox = TRUE)
-    say("跳过正式建模：有效出现点少于5个。")
+    say("跳过正式建模：有效出现点少于5个；如确需出图，可在界面主动启用极小样本探索性模式。")
     return(summary)
   }
 
+  if (policy$tiny_mode) {
+    say("警告：启用极小样本探索性模式；结果不可用于正式精度结论。")
+  }
+
   species_env <- env
-  max_for_tier <- switch(policy$tier, exploratory = 3L, small = 5L, standard = as.integer(cfg$max_variables))
+  max_for_tier <- switch(
+    policy$tier,
+    tiny = 2L,
+    exploratory = 3L,
+    small = 5L,
+    standard = as.integer(cfg$max_variables)
+  )
   if (terra::nlyr(species_env) > max_for_tier) species_env <- species_env[[seq_len(max_for_tier)]]
   model_dir <- file.path(output, "biomod_workspace")
   dir.create(model_dir, recursive = TRUE, showWarnings = FALSE)
@@ -283,8 +306,10 @@ run_species <- function(species_name, raw_data, env, cfg) {
     resp.xy = data[, c("lon", "lat")],
     expl.var = species_env,
     dir.name = model_dir,
-    PA.nb.rep = if (presence_only) as.integer(cfg$pa_repetitions) else 0,
-    PA.nb.absences = as.integer(cfg$pa_absences),
+    PA.nb.rep = if (presence_only) {
+      if (policy$tiny_mode) 1L else as.integer(cfg$pa_repetitions)
+    } else 0,
+    PA.nb.absences = if (policy$tiny_mode) min(200L, as.integer(cfg$pa_absences)) else as.integer(cfg$pa_absences),
     PA.strategy = if (presence_only) "random" else NULL,
     na.rm = TRUE,
     filter.raster = TRUE,
@@ -296,15 +321,17 @@ run_species <- function(species_name, raw_data, env, cfg) {
     modeling.id = "BiomodStudio",
     models = policy$algorithms,
     CV.strategy = policy$cv,
-    CV.nb.rep = as.integer(cfg$cv_repetitions),
+    CV.nb.rep = if (policy$tiny_mode) 1L else as.integer(cfg$cv_repetitions),
     CV.do.full.models = TRUE,
     OPT.strategy = "bigboss",
     metric.eval = c("TSS", "AUCroc"),
-    var.import = 3,
+    var.import = if (policy$tiny_mode) 0 else 3,
     nb.cpu = as.integer(cfg$cpu),
     seed.val = as.integer(cfg$seed)
   )
-  if (policy$cv == "random") cv_args$CV.perc <- as.numeric(cfg$cv_training_percent) / 100
+  if (policy$cv == "random") {
+    cv_args$CV.perc <- if (policy$tiny_mode) 2 / 3 else as.numeric(cfg$cv_training_percent) / 100
+  }
   if (policy$cv == "kfold") cv_args$CV.k <- min(5L, max(2L, floor(n_presence / 3)))
   if (policy$cv == "strat") cv_args$CV.strat <- "both"
 
@@ -312,18 +339,68 @@ run_species <- function(species_name, raw_data, env, cfg) {
   evaluations <- get_evaluations(model)
   utils::write.csv(evaluations, file.path(output, "model_evaluations.csv"), row.names = FALSE)
 
-  projection <- BIOMOD_Projection(
+  models_for_projection <- "all"
+  if (policy$tiny_mode) {
+    built_models <- get_built_models(model)
+    models_for_projection <- grep("_allData_allRun_", built_models, value = TRUE)
+    if (!length(models_for_projection)) {
+      stop("极小样本模式没有成功建立可用于投影的全数据模型。")
+    }
+  }
+
+  projection_args <- list(
     bm.mod = model,
     proj.name = "current",
     new.env = species_env,
-    models.chosen = "all",
-    metric.binary = "TSS",
+    models.chosen = models_for_projection,
     build.clamping.mask = TRUE,
     nb.cpu = as.integer(cfg$cpu),
     seed.val = as.integer(cfg$seed)
   )
+  if (!policy$tiny_mode) projection_args$metric.binary <- "TSS"
+  projection <- do.call(BIOMOD_Projection, projection_args)
   single_predictions <- get_predictions(projection)
   terra::writeRaster(single_predictions, file.path(output, "single_model_predictions.tif"), overwrite = TRUE)
+
+  if (policy$tiny_mode) {
+    exploratory_grid <- if (terra::nlyr(single_predictions) == 1L) {
+      single_predictions[[1]]
+    } else {
+      terra::app(single_predictions, mean, na.rm = TRUE)
+    }
+    names(exploratory_grid) <- "tiny_sample_exploratory_mean"
+    terra::writeRaster(
+      exploratory_grid,
+      file.path(output, "tiny_sample_exploratory_mean.tif"),
+      overwrite = TRUE
+    )
+    write_suitability_map(
+      exploratory_grid,
+      data,
+      file.path(output, "tiny_sample_exploratory_map.png"),
+      paste0(species_name, " EXPLORATORY ONLY (n=", n_presence, "; not for formal inference)")
+    )
+    warning_text <- c(
+      "EXTREME SMALL-SAMPLE EXPLORATORY OUTPUT",
+      paste0("Species: ", species_name),
+      paste0("Independent presence cells: ", n_presence),
+      paste0("Models successfully projected: ", paste(models_for_projection, collapse = ", ")),
+      paste0("Environmental variables: ", paste(names(species_env), collapse = ", ")),
+      "This map is an exploratory environmental extrapolation only.",
+      "AUC/TSS values are not reliable with 3-4 independent presence cells.",
+      "Do not present this output as a formally validated species distribution model."
+    )
+    writeLines(warning_text, file.path(output, "EXPLORATORY_WARNING.txt"), useBytes = TRUE)
+    summary$status <- "exploratory_tiny_sample_map"
+    summary$exploratory_only <- TRUE
+    summary$formal_validation <- FALSE
+    summary$variables <- names(species_env)
+    summary$models_projected <- models_for_projection
+    summary$warning <- "3-4 independent presence cells; not for formal inference"
+    jsonlite::write_json(summary, file.path(output, "summary.json"), pretty = TRUE, auto_unbox = TRUE)
+    say("极小样本探索性预测图已生成；请勿作为正式模型精度结论。")
+    return(summary)
+  }
 
   ensemble_ok <- tryCatch({
     ensemble <- BIOMOD_EnsembleModeling(
