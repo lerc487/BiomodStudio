@@ -17,6 +17,10 @@ log_file <- file.path(cfg$output_dir, "biomodstudio_run.log")
 log_connection <- file(log_file, open = "wt", encoding = "UTF-8")
 sink(log_connection, type = "output", split = TRUE)
 sink(log_connection, type = "message", append = TRUE)
+options(error = quote({
+  cat("\n[BiomodStudio] 致命错误：", geterrmessage(), "\n", sep = "")
+  flush.console()
+}))
 on.exit({
   sink(type = "message")
   sink(type = "output")
@@ -44,27 +48,53 @@ read_occurrences <- function(path) {
 }
 
 build_species_tables <- function(data, cfg) {
-  required <- c(cfg$lon_col, cfg$lat_col)
-  missing <- setdiff(required, names(data))
-  if (length(missing)) stop("数据缺少列：", paste(missing, collapse = ", "))
+  resolve_column <- function(requested, aliases, label, required = TRUE) {
+    if (nzchar(requested) && requested %in% names(data)) return(requested)
+    normalized <- tolower(trimws(names(data)))
+    alias_index <- match(tolower(aliases), normalized, nomatch = 0L)
+    alias_index <- alias_index[alias_index > 0L]
+    if (length(alias_index)) {
+      detected <- names(data)[alias_index[[1]]]
+      say("自动识别", label, "列：", detected)
+      return(detected)
+    }
+    if (required) {
+      stop("无法识别", label, "列。当前列名：", paste(names(data), collapse = ", "))
+    }
+    ""
+  }
+
+  lon_col <- resolve_column(cfg$lon_col,
+                            c("lon", "long", "longitude", "x", "经度"), "经度")
+  lat_col <- resolve_column(cfg$lat_col,
+                            c("lat", "latitude", "y", "纬度"), "纬度")
+  cfg$lon_col <- lon_col
+  cfg$lat_col <- lat_col
 
   mode <- cfg$table_mode
   if (mode == "single") {
-    response <- if (nzchar(cfg$response_col) && cfg$response_col %in% names(data)) {
-      data[[cfg$response_col]]
+    response_col <- resolve_column(cfg$response_col,
+                                   c("presence", "response", "occurrence", "pa", "出现", "是否出现"),
+                                   "响应", required = cfg$observation_type == "presence_absence")
+    response <- if (nzchar(response_col)) {
+      data[[response_col]]
     } else rep(1, nrow(data))
     return(setNames(list(data.frame(
       lon = data[[cfg$lon_col]], lat = data[[cfg$lat_col]], response = response
     )), cfg$single_species))
   }
   if (mode == "long") {
-    if (!(cfg$species_col %in% names(data))) stop("找不到物种名称列：", cfg$species_col)
-    species_names <- unique(as.character(data[[cfg$species_col]]))
+    species_col <- resolve_column(cfg$species_col,
+                                  c("species", "scientific_name", "taxon", "物种", "物种名"), "物种名称")
+    response_col <- resolve_column(cfg$response_col,
+                                   c("presence", "response", "occurrence", "pa", "出现", "是否出现"),
+                                   "响应", required = cfg$observation_type == "presence_absence")
+    species_names <- unique(as.character(data[[species_col]]))
     species_names <- species_names[!is.na(species_names) & nzchar(species_names)]
     out <- lapply(species_names, function(sp) {
-      part <- data[as.character(data[[cfg$species_col]]) == sp, , drop = FALSE]
-      response <- if (nzchar(cfg$response_col) && cfg$response_col %in% names(part)) {
-        part[[cfg$response_col]]
+      part <- data[as.character(data[[species_col]]) == sp, , drop = FALSE]
+      response <- if (nzchar(response_col)) {
+        part[[response_col]]
       } else rep(1, nrow(part))
       data.frame(lon = part[[cfg$lon_col]], lat = part[[cfg$lat_col]], response = response)
     })

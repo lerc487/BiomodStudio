@@ -205,16 +205,19 @@ class BiomodStudioApp(tk.Tk):
         path = filedialog.askopenfilename(filetypes=[("CSV files", "*.csv"), ("All files", "*.*")])
         if path:
             self.variables[key].set(path)
+            if key == "occurrence_file":
+                self._inspect_csv(show_errors=False)
 
     def _choose_dir(self, key: str) -> None:
         path = filedialog.askdirectory()
         if path:
             self.variables[key].set(path)
 
-    def _inspect_csv(self) -> None:
+    def _inspect_csv(self, show_errors: bool = True) -> None:
         path = Path(str(self.variables["occurrence_file"].get()))
         if not path.exists():
-            messagebox.showerror(APP_NAME, "请先选择存在的 CSV 文件。")
+            if show_errors:
+                messagebox.showerror(APP_NAME, "请先选择存在的 CSV 文件。")
             return
         try:
             with path.open("r", encoding="utf-8-sig", newline="") as handle:
@@ -225,8 +228,24 @@ class BiomodStudioApp(tk.Tk):
                 header = next(reader)
                 rows = sum(1 for _ in reader)
             self.csv_info.configure(text=f"{rows} 行；列：{', '.join(header)}")
+            normalized = {name.strip().lower(): name for name in header}
+            candidates = {
+                "lon_col": ("lon", "long", "longitude", "x", "经度"),
+                "lat_col": ("lat", "latitude", "y", "纬度"),
+                "response_col": ("presence", "response", "occurrence", "pa", "出现", "是否出现"),
+                "species_col": ("species", "scientific_name", "taxon", "物种", "物种名"),
+            }
+            detected = []
+            for key, aliases in candidates.items():
+                match = next((normalized[a] for a in aliases if a in normalized), None)
+                if match:
+                    self.variables[key].set(match)
+                    detected.append(f"{key}={match}")
+            if detected:
+                self._append_log("自动识别列名：" + ", ".join(detected) + "\n")
         except Exception as exc:
-            messagebox.showerror(APP_NAME, f"读取 CSV 失败：\n{exc}")
+            if show_errors:
+                messagebox.showerror(APP_NAME, f"读取 CSV 失败：\n{exc}")
 
     def _config(self) -> dict:
         def number(name: str, cast):
@@ -326,7 +345,7 @@ class BiomodStudioApp(tk.Tk):
         self._append_log(f"R runtime: {rscript}\n配置: {config_path}\n")
 
         env = os.environ.copy()
-        for locale_key in ("LC_ALL", "LC_CTYPE"):
+        for locale_key in ("LANG", "LC_ALL", "LC_CTYPE"):
             if env.get(locale_key, "").upper() == "C.UTF-8":
                 env.pop(locale_key, None)
         portable_library = app_root() / "runtime" / "R-library"
