@@ -9,7 +9,7 @@ roots <- c(
   "biomod2", "terra", "raster", "sp", "jsonlite", "ggplot2", "dplyr",
   "gam", "mgcv", "gbm", "mda", "randomForest", "rpart", "earth",
   "maxnet", "nnet", "pROC", "PresenceAbsence", "caret", "foreach",
-  "doParallel", "checkmate", "tidyr", "purrr", "rlang"
+  "doParallel", "checkmate", "tidyr", "purrr", "rlang", "ENMeval"
 )
 
 installed <- installed.packages(lib.loc = source_libraries)

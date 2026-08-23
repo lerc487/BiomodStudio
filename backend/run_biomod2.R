@@ -388,4 +388,9 @@ results <- lapply(names(species_tables), function(sp) {
 })
 names(results) <- names(species_tables)
 jsonlite::write_json(results, file.path(cfg$output_dir, "run_summary.json"), pretty = TRUE, auto_unbox = TRUE)
-say("全部任务结束。")
+failed <- vapply(results, function(result) identical(result$status, "failed"), logical(1))
+if (any(failed)) {
+  say("任务结束，但有物种建模失败：", paste(names(results)[failed], collapse = ", "))
+  quit(save = "no", status = 1L, runLast = FALSE)
+}
+say("全部任务成功结束。")
