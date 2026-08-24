@@ -6,7 +6,7 @@ private_source <- gsub("\\\\", "/", args[[2]])
 source_libraries <- unique(c(private_source, .libPaths()))
 
 roots <- c(
-  "biomod2", "terra", "raster", "sp", "jsonlite", "ggplot2", "dplyr",
+  "biomod2", "terra", "raster", "sp", "dismo", "jsonlite", "ggplot2", "dplyr",
   "gam", "mgcv", "gbm", "mda", "randomForest", "rpart", "earth",
   "maxnet", "nnet", "pROC", "PresenceAbsence", "caret", "foreach",
   "doParallel", "checkmate", "tidyr", "purrr", "rlang", "ENMeval"
