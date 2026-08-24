@@ -204,7 +204,8 @@ clean_species <- function(data, env) {
 }
 
 sample_tier <- function(n_presence) {
-  if (n_presence < 3) return("insufficient")
+  if (n_presence < 2) return("insufficient")
+  if (n_presence == 2) return("two_point")
   if (n_presence < 5) return("tiny")
   if (n_presence < 10) return("exploratory")
   if (n_presence < 30) return("small")
@@ -214,15 +215,20 @@ sample_tier <- function(n_presence) {
 policy_for <- function(n_presence, cfg) {
   tier <- sample_tier(n_presence)
   algorithms <- as.character(cfg$algorithms)
+  if (tier == "two_point") {
+    algorithms <- character()
+  }
   if (tier == "tiny") {
     algorithms <- if (isTRUE(cfg$allow_tiny_sample)) c("MAXNET", "SRE") else character()
   }
   if (tier == "exploratory") algorithms <- intersect(algorithms, c("GLM", "SRE", "MAXNET"))
   if (tier == "small") algorithms <- intersect(algorithms, c("GLM", "GAM", "CTA", "RF", "SRE", "MAXNET"))
-  if (!length(algorithms) && !(tier %in% c("insufficient", "tiny"))) algorithms <- "GLM"
+  if (!length(algorithms) && !(tier %in% c("insufficient", "two_point", "tiny"))) algorithms <- "GLM"
 
   cv <- as.character(cfg$cv_strategy)
-  if (tier == "tiny") {
+  if (tier == "two_point") {
+    cv <- "none"
+  } else if (tier == "tiny") {
     cv <- "random"
   } else if (cv == "auto") {
     cv <- if (tier == "standard") "block" else if (tier == "small") "kfold" else "random"
@@ -231,6 +237,7 @@ policy_for <- function(n_presence, cfg) {
     tier = tier,
     algorithms = algorithms,
     cv = cv,
+    two_point_mode = tier == "two_point" && isTRUE(cfg$allow_tiny_sample),
     tiny_mode = tier == "tiny" && isTRUE(cfg$allow_tiny_sample)
   )
 }
@@ -250,6 +257,58 @@ write_suitability_map <- function(grid, points_data, path, title) {
        xlab = "Longitude", ylab = "Latitude")
   points(points_data$lon[points_data$response == 1], points_data$lat[points_data$response == 1],
          pch = 21, bg = "cyan", col = "black", cex = 0.7)
+}
+
+build_two_point_similarity <- function(env, data) {
+  presence_xy <- data[data$response == 1, c("lon", "lat"), drop = FALSE]
+  if (nrow(presence_xy) != 2L) stop("两点环境相似性模式必须恰好有2个独立出现栅格点。")
+
+  reference_values <- terra::extract(env, presence_xy, ID = FALSE)
+  if (!all(stats::complete.cases(reference_values))) {
+    stop("两个出现点中存在无法提取完整环境值的坐标。")
+  }
+
+  layer_stats <- terra::global(env, fun = c("mean", "sd"), na.rm = TRUE)
+  means <- as.numeric(layer_stats[, "mean"])
+  scales <- as.numeric(layer_stats[, "sd"])
+  valid_scale <- is.finite(scales) & scales > 0
+  if (!any(valid_scale)) stop("环境变量没有可用于相似性计算的变化。")
+
+  env <- env[[which(valid_scale)]]
+  reference_values <- reference_values[, valid_scale, drop = FALSE]
+  means <- means[valid_scale]
+  scales <- scales[valid_scale]
+
+  distances <- lapply(seq_len(2L), function(point_index) {
+    squared <- lapply(seq_len(terra::nlyr(env)), function(layer_index) {
+      reference_z <- (reference_values[point_index, layer_index] - means[layer_index]) / scales[layer_index]
+      layer_z <- (env[[layer_index]] - means[layer_index]) / scales[layer_index]
+      (layer_z - reference_z)^2
+    })
+    squared_stack <- do.call(c, squared)
+    if (terra::nlyr(squared_stack) == 1L) squared_stack[[1]] else terra::app(squared_stack, sum)
+  })
+
+  nearest_squared_distance <- terra::app(do.call(c, distances), min)
+  similarity <- exp(-0.5 * nearest_squared_distance)
+  similarity <- terra::clamp(similarity, lower = 0, upper = 1, values = TRUE)
+  names(similarity) <- "two_point_environmental_similarity"
+  list(grid = similarity, variables = names(env), reference_values = reference_values)
+}
+
+select_two_point_environment <- function(env, data, user_selected = FALSE) {
+  if (terra::nlyr(env) <= 2L) return(env)
+  if (isTRUE(user_selected)) return(env[[seq_len(2L)]])
+
+  presence_xy <- data[data$response == 1, c("lon", "lat"), drop = FALSE]
+  reference_values <- terra::extract(env, presence_xy, ID = FALSE)
+  layer_sd <- as.numeric(terra::global(env, fun = "sd", na.rm = TRUE)[, 1])
+  contrast <- abs(as.numeric(reference_values[1, ]) - as.numeric(reference_values[2, ])) / layer_sd
+  contrast[!is.finite(contrast)] <- -Inf
+  ranked <- order(contrast, decreasing = TRUE)
+  ranked <- ranked[is.finite(contrast[ranked])]
+  if (!length(ranked)) return(env[[seq_len(2L)]])
+  env[[head(ranked, 2L)]]
 }
 
 run_species <- function(species_name, raw_data, env, cfg) {
@@ -275,11 +334,71 @@ run_species <- function(species_name, raw_data, env, cfg) {
   write_point_map(data, env, file.path(output, "occurrence_points.png"),
                   paste0(species_name, " occurrence points (n=", n_presence, ")"))
 
-  if (policy$tier == "insufficient" || (policy$tier == "tiny" && !policy$tiny_mode)) {
+  if (policy$tier == "insufficient" ||
+      (policy$tier == "two_point" && !policy$two_point_mode) ||
+      (policy$tier == "tiny" && !policy$tiny_mode)) {
     summary$status <- "not_modelled_insufficient_presences"
     summary$exploratory_only <- FALSE
     jsonlite::write_json(summary, file.path(output, "summary.json"), pretty = TRUE, auto_unbox = TRUE)
-    say("跳过正式建模：有效出现点少于5个；如确需出图，可在界面主动启用极小样本探索性模式。")
+    say("跳过正式建模：有效出现点少于5个；如有2-4个独立点且确需出图，可在界面主动启用极小样本探索性模式。")
+    return(summary)
+  }
+
+  if (policy$two_point_mode) {
+    say("警告：启用2点环境相似性探索模式；该结果不是物种分布模型预测。")
+    requested_variables <- as.character(cfg$selected_variables)
+    requested_variables <- requested_variables[nzchar(requested_variables)]
+    species_env <- select_two_point_environment(
+      env,
+      data,
+      user_selected = length(requested_variables) > 0L
+    )
+    say("2点环境相似性变量：", paste(names(species_env), collapse = ", "))
+    result <- build_two_point_similarity(species_env, data)
+    terra::writeRaster(
+      result$grid,
+      file.path(output, "two_point_environmental_similarity.tif"),
+      overwrite = TRUE
+    )
+    write_suitability_map(
+      result$grid,
+      data,
+      file.path(output, "two_point_environmental_similarity_map.png"),
+      paste0(species_name, " TWO-POINT ENVIRONMENTAL SIMILARITY (exploratory only)")
+    )
+    reference_table <- data.frame(
+      point = seq_len(2L),
+      lon = data$lon[data$response == 1],
+      lat = data$lat[data$response == 1],
+      result$reference_values,
+      check.names = FALSE
+    )
+    utils::write.csv(
+      reference_table,
+      file.path(output, "two_point_environmental_references.csv"),
+      row.names = FALSE
+    )
+    warning_text <- c(
+      "TWO-POINT ENVIRONMENTAL SIMILARITY — EXPLORATORY OUTPUT ONLY",
+      paste0("Species: ", species_name),
+      "Independent presence cells: 2",
+      paste0("Environmental variables: ", paste(result$variables, collapse = ", ")),
+      "Method: similarity = exp(-0.5 * D^2), where D is the standardized environmental distance to the nearer reference point.",
+      "This is not a fitted biomod2 species distribution model.",
+      "No pseudo-absence, cross-validation, AUC or TSS result was produced.",
+      "Do not present this output as a formally validated distribution prediction."
+    )
+    writeLines(warning_text, file.path(output, "TWO_POINT_EXPLORATORY_WARNING.txt"), useBytes = TRUE)
+    summary$status <- "exploratory_two_point_environmental_similarity"
+    summary$exploratory_only <- TRUE
+    summary$formal_validation <- FALSE
+    summary$variables <- result$variables
+    summary$method <- "nearest-reference standardized environmental similarity"
+    summary$output_raster <- "two_point_environmental_similarity.tif"
+    summary$output_map <- "two_point_environmental_similarity_map.png"
+    summary$warning <- "2 independent presence cells; environmental similarity only, not an SDM"
+    jsonlite::write_json(summary, file.path(output, "summary.json"), pretty = TRUE, auto_unbox = TRUE)
+    say("2点环境相似性探索图已生成；该图不是正式物种分布模型预测。")
     return(summary)
   }
 
@@ -290,6 +409,7 @@ run_species <- function(species_name, raw_data, env, cfg) {
   species_env <- env
   max_for_tier <- switch(
     policy$tier,
+    two_point = 2L,
     tiny = 2L,
     exploratory = 3L,
     small = 5L,

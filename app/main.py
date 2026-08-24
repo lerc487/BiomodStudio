@@ -176,12 +176,12 @@ class BiomodStudioApp(tk.Tk):
         self._row_entry(fields, 8, "随机种子", "seed", "123")
         ttk.Checkbutton(
             tab,
-            text="允许3–4个独立点生成极小样本探索性预测图（不可作为正式模型精度结论）",
+            text="允许2–4个独立点生成探索图（2点为环境相似性图，3–4点为极小样本预测）",
             variable=self._bool_v("allow_tiny_sample", False),
         ).grid(row=2, column=0, columnspan=4, sticky="w", pady=(0, 6))
         ttk.Label(
             tab,
-            text="auto 会根据有效出现点数降低变量数和算法复杂度。极小样本模式仅使用 MAXNET/SRE、最多2个变量，并在输出中写入醒目警告。",
+            text="2点模式不拟合SDM，只计算与两个采集点的环境相似度；3–4点模式仅使用 MAXNET/SRE。两种模式最多使用2个变量，并写入醒目警告。",
             foreground="#9a3412",
             wraplength=850,
         ).grid(row=3, column=0, columnspan=4, sticky="w")
@@ -346,8 +346,8 @@ class BiomodStudioApp(tk.Tk):
         if config["allow_tiny_sample"]:
             proceed = messagebox.askyesno(
                 APP_NAME,
-                "极小样本模式只能生成探索性预测图，不能提供可靠的AUC/TSS验证，"
-                "也不能替代补充采样。\n\n是否确认继续？",
+                "极小样本模式只能生成探索性图，不能提供可靠的AUC/TSS验证。"
+                "其中2点结果只是环境相似性图，不是物种分布模型预测，也不能替代补充采样。\n\n是否确认继续？",
             )
             if not proceed:
                 return
