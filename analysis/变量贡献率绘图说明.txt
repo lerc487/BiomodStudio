@@ -1,0 +1,106 @@
+BiomodStudio / biomod2 环境变量贡献率箱线图
+=============================================
+
+一、脚本位置
+
+analysis\plot_variable_contribution.R
+
+二、输入要求
+
+输入目录中需要包含 biomod2 生成的：
+
+1. variables.importance
+2. models.evaluation
+
+通常它们位于：
+
+物种结果目录\biomod_workspace\物种名\.BIOMOD_DATA\运行编号\
+
+也可以直接把较上层的物种结果目录交给脚本。脚本会递归查找 variables.importance，
+如果发现多个运行结果，会自动选择修改时间最新的一个，并在控制台打印实际使用的文件路径。
+
+建模时必须设置 var.import > 0。当前 BiomodStudio 正式模式默认 var.import = 3，
+因此正式模型完成后通常已经存在变量重要性数据。
+
+三、最简单的运行方法
+
+在 PowerShell 中进入项目目录：
+
+cd "C:\Users\e\Desktop\rundata\codex 运行工作区\BiomodStudio"
+
+然后运行：
+
+.\dist\BiomodStudio\runtime\R\bin\Rscript.exe --vanilla `
+  .\analysis\plot_variable_contribution.R `
+  "C:\你的结果目录\Target_species"
+
+默认设置：
+
+- TSS > 0.75
+- AUC > 0.80
+- 显示全部环境变量
+- 排除 Full / allData 模型
+- 按变量贡献率中位数从高到低排列
+
+四、指定输出目录和参数
+
+.\dist\BiomodStudio\runtime\R\bin\Rscript.exe --vanilla `
+  .\analysis\plot_variable_contribution.R `
+  "C:\你的结果目录\Target_species" `
+  "C:\你的结果目录\Target_species\贡献率分析" `
+  0.75 `
+  0.80 `
+  8
+
+最后一个数字8表示只在图中显示中位贡献率最高的8个环境变量；CSV仍保存全部变量。
+设置为0表示显示全部变量。
+
+五、不按TSS和AUC筛选
+
+如果只是检查旧数据，可以将两个阈值都设为NA：
+
+.\dist\BiomodStudio\runtime\R\bin\Rscript.exe --vanilla `
+  .\analysis\plot_variable_contribution.R `
+  "C:\你的结果目录\Target_species" `
+  "C:\你的输出目录" `
+  NA `
+  NA `
+  0
+
+正式论文分析不建议为了生成图片而取消或降低已经确定的模型评价阈值。
+
+六、输出文件
+
+variable_contribution_boxplot.png
+    300 dpi箱线图，可插入Word论文。
+
+variable_contribution_boxplot.pdf
+    矢量版箱线图。
+
+variable_contribution_long.csv
+    每个算法、交叉验证和伪缺失重复的原始重要性及归一化贡献率。
+
+variable_contribution_summary.csv
+    各变量的平均值、中位数、四分位数、最小值和最大值。
+
+qualified_model_scores.csv
+    满足TSS和AUC阈值、实际用于贡献率分析的模型。
+
+variable_contribution_analysis.txt
+    根据实际结果自动生成的简要分析文字。
+
+七、贡献率计算方法
+
+biomod2变量重要性采用随机置换法计算，原始值为打乱变量前后预测结果的变化程度，
+并不是天然相加等于100%的百分比。脚本在每个“算法×交叉验证×伪缺失”模型内部计算：
+
+变量贡献率 = 该变量重要性 / 该模型全部变量重要性之和 × 100%
+
+因此图中的纵轴名称为“相对贡献率（%）”。
+
+八、注意事项
+
+1. 2点环境相似性模式没有正式模型，不能绘制此图。
+2. 3–4点极小样本结果不适合用于正式变量贡献率结论。
+3. 如果没有模型同时满足TSS > 0.75且AUC > 0.80，脚本会停止，不会自动降低阈值。
+4. 箱线图说明变量对模型预测的相对影响，不能单独证明因果关系。
