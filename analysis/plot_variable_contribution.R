@@ -78,7 +78,8 @@ locate_files <- function(path) {
     pattern = "^variables\\.importance$",
     recursive = TRUE,
     full.names = TRUE,
-    include.dirs = FALSE
+    include.dirs = FALSE,
+    all.files = TRUE
   )
   importance_file <- choose_latest(importance_files, "variables.importance")
   if (!is.na(importance_file)) {
@@ -93,7 +94,8 @@ locate_files <- function(path) {
     pattern = "^(variable_importance_raw|variables_importance|variable_importance)\\.csv$",
     recursive = TRUE,
     full.names = TRUE,
-    ignore.case = TRUE
+    ignore.case = TRUE,
+    all.files = TRUE
   )
   csv_file <- choose_latest(csv_candidates, "变量重要性CSV")
   if (!is.na(csv_file)) {
@@ -289,6 +291,20 @@ if (is.finite(tss_threshold) || is.finite(auc_threshold)) {
 }
 
 if (!nrow(importance)) stop("评价指标筛选后没有匹配到变量重要性记录。")
+
+# 新版biomod2会为同一个变量和模型保存多次置换结果。
+# 先在“变量×算法×CV×PA”内部取置换均值，避免重复次数改变百分比总和。
+importance <- stats::aggregate(
+  x = list(importance = importance$importance),
+  by = list(
+    variable = importance$variable,
+    algorithm = importance$algorithm,
+    run = importance$run,
+    pa = importance$pa,
+    model_id = importance$model_id
+  ),
+  FUN = function(v) mean(v, na.rm = TRUE)
+)
 
 # biomod2的重要性是1-cor，不天然等于百分比。这里在每个算法×CV×PA模型内部归一化。
 model_sums <- ave(importance$importance, importance$model_id, FUN = function(v) sum(v, na.rm = TRUE))
